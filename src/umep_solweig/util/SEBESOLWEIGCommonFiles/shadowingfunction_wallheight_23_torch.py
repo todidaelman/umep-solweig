@@ -1,4 +1,5 @@
 from __future__ import division
+import math
 
 try:
     import torch
@@ -273,3 +274,390 @@ def shadowingfunction_wallheight_23(
         if walls_scheme is not False
         else (vegsh, sh, vbshvegsh, wallsh, wallsun, wallshve, facesh, facesun)
     )
+
+
+def _treecover_extinction(treecover, treecover_lut, shape, device, dtype):
+    """
+    Validate the tree cover inputs and build the per-pixel extinction raster.
+
+    Returns
+    -------
+    tree_ids : (sizex, sizey) int64 tensor, 0 where there is no tree
+    kcoef    : (sizex, sizey) tensor of `dtype`, G * LAD [1/m] of the tree
+               class in each pixel, 0 where there is no tree
+    present  : sorted list of the tree ids that occur in the raster
+    """
+    if treecover_lut is None:
+        raise ValueError(
+            "treecover_lut must be provided when treecover is given"
+        )
+    treecover = torch.as_tensor(treecover, device=device)
+    if tuple(treecover.shape) != tuple(shape):
+        raise ValueError(
+            "treecover has shape {} but the DSM has shape {}".format(
+                tuple(treecover.shape), tuple(shape)
+            )
+        )
+
+    # everything that is not a positive id (0, negative, nodata, NaN) = no tree
+    tree_ids = torch.where(
+        treecover > 0, treecover, torch.zeros_like(treecover)
+    ).to(torch.int64)
+    present, inverse = torch.unique(tree_ids, return_inverse=True)
+    present = [int(tid) for tid in present.tolist()]
+
+    lut = {int(key): value for key, value in treecover_lut.items()}
+    missing = [tid for tid in present if tid > 0 and tid not in lut]
+    if missing:
+        raise ValueError(
+            "treecover contains ids that are not in treecover_lut: {}".format(
+                missing
+            )
+        )
+
+    kcoef_present = []
+    for tid in present:
+        if tid <= 0:
+            kcoef_present.append(0.0)
+            continue
+        lad = float(lut[tid]["LAD"])
+        g = float(lut[tid].get("G", 0.5))
+        if not (
+            math.isfinite(lad) and lad >= 0.0 and math.isfinite(g) and g >= 0.0
+        ):
+            raise ValueError(
+                "treecover_lut entry {} needs finite LAD >= 0 and G >= 0, "
+                "got LAD={}, G={}".format(tid, lad, g)
+            )
+        kcoef_present.append(g * lad)
+
+    kcoef = torch.tensor(kcoef_present, device=device, dtype=dtype)[inverse]
+    return tree_ids, kcoef, [tid for tid in present if tid > 0]
+
+
+def shadowingfunction_wallheight_23_treecover(
+    a,
+    vegdem,
+    vegdem2,
+    azimuth,
+    altitude,
+    scale,
+    amaxvalue,
+    bush,
+    walls,
+    aspect,
+    device,
+    walls_scheme=False,
+    aspect_scheme=False,
+    *,
+    treecover=None,
+    treecover_lut=None,
+    debug=False,
+):
+    """
+    shadowingfunction_wallheight_23 with a per-pixel vegetation transmissivity
+    from the Lambert-Beer law (transmissivity scheme 1). Torch version of
+    shadowingfunction_wallheight_23_treecover in
+    shadowingfunction_wallheight_23.py; see there for the method.
+
+    The shadow casting is identical to shadowingfunction_wallheight_23: the
+    first outputs are the same tensors that function returns.
+
+    INPUTS (in addition to shadowingfunction_wallheight_23, keyword only):
+    treecover = tree id raster (tensor or array), same shape as the DSM.
+                Values <= 0 = no tree.
+    treecover_lut = dict {tree id: {"LAD": leaf area density [m2/m3],
+                                    "G": leaf projection function [-]}}
+                    "G" is optional and defaults to 0.5. Every id in
+                    treecover needs an entry.
+    debug = if True, also return the path length per tree id.
+
+    OUTPUT:
+    Without treecover: exactly the output of shadowingfunction_wallheight_23.
+
+    With treecover, the output of shadowingfunction_wallheight_23 followed by
+    tree_transmissivity = exp(-sum(G * LAD * dL)), 1 where the pixel is not
+                          in vegetation shadow (vegsh == 1)
+    L_total = total slant path length through tree crowns [m]
+    and, if debug is True,
+    tree_pathlength_overlap = dict {tree id: path length through that id [m]}
+
+    tree_transmissivity and L_total have the dtype of the DSM.
+
+    Note: unlike shadowingfunction_wallheight_23, azimuth and altitude are
+    not changed in place, so no .clone() is needed in the call.
+
+    Todi Daelman, Ghent University, 2026
+    """
+
+    if treecover is None:
+        return shadowingfunction_wallheight_23(
+            a,
+            vegdem,
+            vegdem2,
+            torch.clone(torch.as_tensor(azimuth, device=device)),
+            torch.clone(torch.as_tensor(altitude, device=device)),
+            scale,
+            amaxvalue,
+            bush,
+            walls,
+            aspect,
+            device,
+            walls_scheme,
+            aspect_scheme,
+        )
+
+    # conversion
+    degrees = torch.pi / 180.0
+    if not torch.is_tensor(azimuth):
+        azimuth = torch.tensor(
+            float(azimuth), dtype=torch.float64, device=device
+        )
+    if not torch.is_tensor(altitude):
+        altitude = torch.tensor(
+            float(altitude), dtype=torch.float64, device=device
+        )
+    azimuth = azimuth * degrees
+    altitude = altitude * degrees
+
+    # measure the size of the image
+    sizex = a.shape[0]
+    sizey = a.shape[1]
+
+    # tree cover: per-pixel extinction coefficient G * LAD
+    if not (0.0 < altitude <= torch.pi / 2 + 1e-6):
+        raise ValueError(
+            "the sun altitude must be between 0 (excluded) and 90 degrees "
+            "to calculate the tree transmissivity"
+        )
+    tree_ids, kcoef, present_ids = _treecover_extinction(
+        treecover, treecover_lut, (sizex, sizey), device, a.dtype
+    )
+
+    # initialise parameters
+    dx = torch.tensor(0.0, device=device)
+    dy = torch.tensor(0.0, device=device)
+    dz = torch.tensor(0.0, device=device)
+    temp = torch.zeros((sizex, sizey), device=device)
+    tempvegdem = torch.zeros((sizex, sizey), device=device)
+    tempvegdem2 = torch.zeros((sizex, sizey), device=device)
+    templastfabovea = torch.zeros((sizex, sizey), device=device)
+    templastgabovea = torch.zeros((sizex, sizey), device=device)
+    bushplant = bush > 1
+    sh = torch.zeros((sizex, sizey), device=device)  # shadows from buildings
+    vbshvegsh = torch.clone(sh)  # vegetation blocking buildings
+    vegsh = torch.add(
+        torch.zeros((sizex, sizey), device=device), bushplant
+    ).to(
+        torch.float64
+    )  # vegetation shadow
+    f = torch.clone(a)
+    shvoveg = torch.clone(vegdem)  # for vegetation shadowvolume
+
+    # other loop parameters
+    pibyfour = torch.pi / 4
+    threetimespibyfour = 3 * pibyfour
+    fivetimespibyfour = 5 * pibyfour
+    seventimespibyfour = 7 * pibyfour
+    sinazimuth = torch.sin(azimuth)
+    cosazimuth = torch.cos(azimuth)
+    tanazimuth = torch.tan(azimuth)
+    signsinazimuth = torch.sign(sinazimuth)
+    signcosazimuth = torch.sign(cosazimuth)
+    dssin = torch.abs(1 / sinazimuth)
+    dscos = torch.abs(1 / cosazimuth)
+    tanaltitudebyscale = torch.tan(altitude) / scale
+
+    index = 0
+
+    # new case with pergola (thin vertical layer of vegetation), August 2021
+    dzprev = 0
+
+    # tree cover: the ray climbs dz_step per iteration and travels
+    # dz_step / sin(altitude) through a column that it crosses completely
+    if ((pibyfour <= azimuth) and (azimuth < threetimespibyfour)) or (
+        (fivetimespibyfour <= azimuth) and (azimuth < seventimespibyfour)
+    ):
+        dz_step = dssin * tanaltitudebyscale
+    else:
+        dz_step = dscos * tanaltitudebyscale
+    halfstep = 0.5 * dz_step
+    inv_sin_alt = 1.0 / torch.sin(altitude)
+    temp_treecover = torch.zeros(
+        (sizex, sizey), device=device, dtype=torch.int64
+    )
+    temp_kcoef = torch.zeros((sizex, sizey), device=device, dtype=a.dtype)
+    k_lambertbeer = torch.zeros(
+        (sizex, sizey), device=device, dtype=a.dtype
+    )  # optical depth sum(G*LAD*dL)
+    L_total = torch.zeros(
+        (sizex, sizey), device=device, dtype=a.dtype
+    )  # slant path length through crowns
+    if debug:
+        tree_pathlength_overlap = {
+            tid: torch.zeros((sizex, sizey), device=device, dtype=a.dtype)
+            for tid in present_ids
+        }
+
+    # main loop
+    while (
+        (amaxvalue >= dz)
+        and (torch.abs(dx) < sizex)
+        and (torch.abs(dy) < sizey)
+    ):
+        if ((pibyfour <= azimuth) and (azimuth < threetimespibyfour)) or (
+            (fivetimespibyfour <= azimuth) and (azimuth < seventimespibyfour)
+        ):
+            dy = signsinazimuth * index
+            dx = (
+                -1
+                * signcosazimuth
+                * torch.abs(torch.round(index / tanazimuth))
+            )
+            ds = dssin
+        else:
+            dy = signsinazimuth * torch.abs(torch.round(index * tanazimuth))
+            dx = -1 * signcosazimuth * index
+            ds = dscos
+
+        # note: dx and dy represent absolute values while ds is an incremental
+        # value
+        dz = (ds * index) * tanaltitudebyscale
+        tempvegdem[0:sizex, 0:sizey] = 0
+        tempvegdem2[0:sizex, 0:sizey] = 0
+        temp[0:sizex, 0:sizey] = 0
+        templastfabovea[0:sizex, 0:sizey] = 0.0
+        templastgabovea[0:sizex, 0:sizey] = 0.0
+        absdx = torch.abs(dx)
+        absdy = torch.abs(dy)
+        xc1 = int((dx + absdx) / 2)
+        xc2 = int(sizex + (dx - absdx) / 2)
+        yc1 = int((dy + absdy) / 2)
+        yc2 = int(sizey + (dy - absdy) / 2)
+        xp1 = -int((dx - absdx) / 2)
+        xp2 = int(sizex - (dx + absdx) / 2)
+        yp1 = -int((dy - absdy) / 2)
+        yp2 = int(sizey - (dy + absdy) / 2)
+
+        tempvegdem[xp1:xp2, yp1:yp2] = vegdem[xc1:xc2, yc1:yc2] - dz
+        tempvegdem2[xp1:xp2, yp1:yp2] = vegdem2[xc1:xc2, yc1:yc2] - dz
+        temp[xp1:xp2, yp1:yp2] = a[xc1:xc2, yc1:yc2] - dz
+
+        f = torch.fmax(f, temp)  # Moving building shadow
+        # moving vegetation shadow volume
+        shvoveg = torch.fmax(shvoveg, tempvegdem)
+
+        sh[f > a] = 1
+        sh[f <= a] = 0
+        fabovea = (tempvegdem > a).int()  # vegdem above DEM
+        gabovea = (tempvegdem2 > a).int()  # vegdem2 above DEM
+
+        # new pergola condition
+        templastfabovea[xp1:xp2, yp1:yp2] = vegdem[xc1:xc2, yc1:yc2] - dzprev
+        templastgabovea[xp1:xp2, yp1:yp2] = vegdem2[xc1:xc2, yc1:yc2] - dzprev
+        lastfabovea = templastfabovea > a
+        lastgabovea = templastgabovea > a
+        dzprev = dz
+        vegsh2 = torch.add(
+            torch.add(
+                torch.add(fabovea, gabovea).to(torch.float64), lastfabovea
+            ).to(torch.float64),
+            lastgabovea,
+        ).to(torch.float64)
+        vegsh2[vegsh2 == 4] = 0.0
+        # vegsh2[vegsh2 == 1] = 0. # This one is the ultimate question...
+        vegsh2[vegsh2 > 0] = 1.0
+
+        vegsh = torch.fmax(vegsh, vegsh2)
+        vegsh[vegsh * sh > 0] = 0
+        # removing shadows 'behind' buildings
+        vbshvegsh = torch.clone(vegsh) + vbshvegsh
+
+        # tree cover: path length through the column the ray is passing now.
+        # Everything is relative to the moved surfaces, i.e. dz is already
+        # subtracted from tempvegdem, tempvegdem2 and temp.
+        temp_treecover[0:sizex, 0:sizey] = 0
+        temp_kcoef[0:sizex, 0:sizey] = 0.0
+        temp_treecover[xp1:xp2, yp1:yp2] = tree_ids[xc1:xc2, yc1:yc2]
+        temp_kcoef[xp1:xp2, yp1:yp2] = kcoef[xc1:xc2, yc1:yc2]
+        crown_top = tempvegdem
+        crown_base = torch.fmax(tempvegdem2, temp)  # not below the ground
+        dz_overlap = torch.minimum(a + halfstep, crown_top) - torch.maximum(
+            a - halfstep, crown_base
+        )
+        dL = (
+            torch.clamp(dz_overlap, min=0.0)
+            * inv_sin_alt
+            * (temp_treecover > 0)
+        ).to(a.dtype)
+        k_lambertbeer += temp_kcoef * dL
+        L_total += dL
+        if debug:
+            for tid in present_ids:
+                tree_pathlength_overlap[tid] += dL * (temp_treecover == tid)
+
+        index += 1
+
+    sh = 1 - sh
+    vbshvegsh[vbshvegsh > 0] = 1
+    vbshvegsh = vbshvegsh - vegsh
+
+    vegsh[vegsh > 0] = 1
+    shvoveg = (shvoveg - a) * vegsh  # Vegetation shadow volume
+    vegsh = 1 - vegsh
+    vbshvegsh = 1 - vbshvegsh
+
+    wallsh, wallsun, wallshve, facesh, facesun = shade_on_walls(
+        azimuth, aspect, walls, a, f, shvoveg
+    )
+
+    if walls_scheme is not False:
+        wallsh_, wallsun_, wallshve_, facesh_, facesun_ = shade_on_walls(
+            azimuth, aspect_scheme, walls_scheme, a, f, shvoveg
+        )
+
+        shade_on_wall = wallsh_.clone()
+        shade_on_wall[shade_on_wall < wallshve_] = wallshve_[
+            shade_on_wall < wallshve_
+        ].to(dtype=shade_on_wall.dtype)
+
+    # tree cover: Lambert-Beer transmissivity, only inside vegetation shadow
+    tree_transmissivity = torch.exp(-k_lambertbeer)
+    tree_transmissivity[vegsh > 0] = 1.0
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "xpu":
+        torch.xpu.empty_cache()
+
+    if walls_scheme is not False:
+        result = (
+            vegsh,
+            sh,
+            vbshvegsh,
+            wallsh,
+            wallsun,
+            wallshve,
+            facesh,
+            facesun,
+            shade_on_wall,
+            tree_transmissivity,
+            L_total,
+        )
+    else:
+        result = (
+            vegsh,
+            sh,
+            vbshvegsh,
+            wallsh,
+            wallsun,
+            wallshve,
+            facesh,
+            facesun,
+            tree_transmissivity,
+            L_total,
+        )
+
+    if debug:
+        result = result + (tree_pathlength_overlap,)
+    return result
