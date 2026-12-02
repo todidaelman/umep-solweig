@@ -232,10 +232,16 @@ def shadowingfunction_20(
         lastfabovea = templastfabovea > a
         lastgabovea = templastgabovea > a
         dzprev = dz
+        # The four boolean grids are converted to float before they are
+        # added: torch.add of two boolean tensors is a logical OR, so their
+        # sum would never reach 4 (ray still below the crown).
         vegsh2 = torch.add(
-            torch.add(torch.add(fabovea, gabovea), lastfabovea).float(),
-            lastgabovea,
-        ).float()
+            torch.add(
+                torch.add(fabovea.float(), gabovea.float()),
+                lastfabovea.float(),
+            ),
+            lastgabovea.float(),
+        )
         vegsh2[vegsh2 == 4] = 0.0
         # vegsh2[vegsh2 == 1] = 0. # This one is the ultimate question...
         vegsh2[vegsh2 > 0] = 1.0

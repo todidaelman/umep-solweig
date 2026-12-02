@@ -260,7 +260,10 @@ def svfForProcessing153(
 
         index = 0
         for j in range(0, skyvaultaltint.shape[0]):
-            for k in range(0, int(360 / skyvaultaziint[j].item())):
+            # The number of patches in the band is taken from aziinterval.
+            # int(360 / skyvaultaziint[j]) loses a patch where the float32
+            # quotient is just below the whole number (e.g. 29.999998).
+            for k in range(0, int(aziinterval[j].item())):
                 iazimuth[index] = k * skyvaultaziint[j] + azistart[j]
                 if iazimuth[index] > 360.0:
                     iazimuth[index] = iazimuth[index] - 360.0
@@ -272,11 +275,18 @@ def svfForProcessing153(
                 if feedback is not None and feedback.isCanceled():
                     feedback.setProgressText("Calculation cancelled")
                     break
+                # float64: in float32 an altitude of 90 degrees is slightly
+                # more than pi/2 in radians, so its tangent is negative and
+                # the zenith patch ends up in building shadow.
                 altitude = torch.tensor(
-                    float(skyvaultaltint[int(i)].item()), device=device
+                    float(skyvaultaltint[int(i)].item()),
+                    dtype=torch.float64,
+                    device=device,
                 )
                 azimuth = torch.tensor(
-                    float(iazimuth[int(index)].item()), device=device
+                    float(iazimuth[int(index)].item()),
+                    dtype=torch.float64,
+                    device=device,
                 )
 
                 # Casting shadow
@@ -295,8 +305,11 @@ def svfForProcessing153(
                             dsm,
                             vegdem,
                             vegdem2,
-                            azimuth,
-                            altitude,
+                            # clones: the function converts the angles to
+                            # radians in place, and they are used in degrees
+                            # further down
+                            azimuth.clone(),
+                            altitude.clone(),
                             scale,
                             amaxvalue,
                             bush,
