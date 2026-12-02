@@ -276,9 +276,12 @@ def shadowingfunction_wallheight_23(
     )
 
 
-def _treecover_extinction(treecover, treecover_lut, shape, device, dtype):
+def _treecover_extinction(treecover, treecover_lut, vegetation, device, dtype):
     """
     Validate the tree cover inputs and build the per-pixel extinction raster.
+
+    vegetation : (sizex, sizey) boolean tensor, True where there is a canopy
+                 above the ground
 
     Returns
     -------
@@ -292,10 +295,10 @@ def _treecover_extinction(treecover, treecover_lut, shape, device, dtype):
             "treecover_lut must be provided when treecover is given"
         )
     treecover = torch.as_tensor(treecover, device=device)
-    if tuple(treecover.shape) != tuple(shape):
+    if tuple(treecover.shape) != tuple(vegetation.shape):
         raise ValueError(
             "treecover has shape {} but the DSM has shape {}".format(
-                tuple(treecover.shape), tuple(shape)
+                tuple(treecover.shape), tuple(vegetation.shape)
             )
         )
 
@@ -303,6 +306,13 @@ def _treecover_extinction(treecover, treecover_lut, shape, device, dtype):
     tree_ids = torch.where(
         treecover > 0, treecover, torch.zeros_like(treecover)
     ).to(torch.int64)
+    unclassified = vegetation & (tree_ids == 0)
+    if unclassified.any():
+        raise ValueError(
+            "{} vegetation pixels have no tree id in treecover. With a tree "
+            "cover raster, every pixel with a canopy needs a tree id "
+            "> 0.".format(int(unclassified.sum().item()))
+        )
     present, inverse = torch.unique(tree_ids, return_inverse=True)
     present = [int(tid) for tid in present.tolist()]
 
@@ -369,8 +379,10 @@ def shadowingfunction_wallheight_23_treecover(
     treecover_lut = dict {tree id: {"LAD": leaf area density [m2/m3],
                                     "G": leaf projection function [-]}}
                     "G" is optional and defaults to 0.5. Every id in
-                    treecover needs an entry.
-    debug = if True, also return the path length per tree id.
+                    treecover needs an entry, and every pixel with a canopy
+                    needs a tree id.
+    debug = if True, also return the path length per tree id and the assumed
+            part of the path length.
 
     OUTPUT:
     Without treecover: exactly the output of shadowingfunction_wallheight_23.
@@ -378,9 +390,11 @@ def shadowingfunction_wallheight_23_treecover(
     With treecover, the output of shadowingfunction_wallheight_23 followed by
     tree_transmissivity = exp(-sum(G * LAD * dL)), 1 where the pixel is not
                           in vegetation shadow (vegsh == 1)
-    L_total = total slant path length through tree crowns [m]
+    L_total = total slant path length through tree crowns [m], measured and
+              assumed
     and, if debug is True,
     tree_pathlength_overlap = dict {tree id: path length through that id [m]}
+    L_assumed = the part of L_total that was assumed, not measured [m]
 
     tree_transmissivity and L_total have the dtype of the DSM.
 
@@ -430,8 +444,9 @@ def shadowingfunction_wallheight_23_treecover(
             "the sun altitude must be between 0 (excluded) and 90 degrees "
             "to calculate the tree transmissivity"
         )
+    vegetation = vegdem > a
     tree_ids, kcoef, present_ids = _treecover_extinction(
-        treecover, treecover_lut, (sizex, sizey), device, a.dtype
+        treecover, treecover_lut, vegetation, device, a.dtype
     )
 
     # initialise parameters
@@ -473,20 +488,33 @@ def shadowingfunction_wallheight_23_treecover(
     # new case with pergola (thin vertical layer of vegetation), August 2021
     dzprev = 0
 
-    # tree cover: the ray climbs dz_step per iteration and travels
-    # dz_step / sin(altitude) through a column that it crosses completely
+    # tree cover: the ray climbs dz_step per iteration. Where the vegetation
+    # shadow test finds a crown but no path through it can be measured, half
+    # of the longest path through one cell (one pixel wide and high) is
+    # assumed, limited to the crown depth where the crown has one.
     if ((pibyfour <= azimuth) and (azimuth < threetimespibyfour)) or (
         (fivetimespibyfour <= azimuth) and (azimuth < seventimespibyfour)
     ):
         dz_step = dssin * tanaltitudebyscale
     else:
         dz_step = dscos * tanaltitudebyscale
-    halfstep = 0.5 * dz_step
     inv_sin_alt = 1.0 / torch.sin(altitude)
+    half_cell = 0.5 * torch.minimum(
+        dz_step, torch.as_tensor(1.0 / scale, device=device).to(dz_step.dtype)
+    )
+    crown_depth = torch.where(
+        vegetation, vegdem - torch.fmax(vegdem2, a), torch.zeros_like(a)
+    )
+    assumed_overlap = torch.where(
+        crown_depth > 0,
+        torch.clamp(crown_depth, max=half_cell.item()),
+        half_cell.to(a.dtype),
+    ).to(a.dtype)
     temp_treecover = torch.zeros(
         (sizex, sizey), device=device, dtype=torch.int64
     )
     temp_kcoef = torch.zeros((sizex, sizey), device=device, dtype=a.dtype)
+    temp_assumed = torch.zeros((sizex, sizey), device=device, dtype=a.dtype)
     k_lambertbeer = torch.zeros(
         (sizex, sizey), device=device, dtype=a.dtype
     )  # optical depth sum(G*LAD*dL)
@@ -498,6 +526,9 @@ def shadowingfunction_wallheight_23_treecover(
             tid: torch.zeros((sizex, sizey), device=device, dtype=a.dtype)
             for tid in present_ids
         }
+        L_assumed = torch.zeros(
+            (sizex, sizey), device=device, dtype=a.dtype
+        )  # assumed part of L_total
 
     # main loop
     while (
@@ -557,6 +588,7 @@ def shadowingfunction_wallheight_23_treecover(
         templastgabovea[xp1:xp2, yp1:yp2] = vegdem2[xc1:xc2, yc1:yc2] - dzprev
         lastfabovea = templastfabovea > a
         lastgabovea = templastgabovea > a
+        dz_stretch = dz - dzprev  # tree cover: climbed since the last step
         dzprev = dz
         vegsh2 = torch.add(
             torch.add(
@@ -573,28 +605,34 @@ def shadowingfunction_wallheight_23_treecover(
         # removing shadows 'behind' buildings
         vbshvegsh = torch.clone(vegsh) + vbshvegsh
 
-        # tree cover: path length through the column the ray is passing now.
-        # Everything is relative to the moved surfaces, i.e. dz is already
-        # subtracted from tempvegdem, tempvegdem2 and temp.
+        # tree cover: path length through the column the ray is passing now,
+        # over the same stretch as the vegetation shadow test above: from the
+        # ray height at the previous step to the height at this step. The
+        # heights are relative to the previous step (templast...).
         temp_treecover[0:sizex, 0:sizey] = 0
         temp_kcoef[0:sizex, 0:sizey] = 0.0
+        temp_assumed[0:sizex, 0:sizey] = 0.0
         temp_treecover[xp1:xp2, yp1:yp2] = tree_ids[xc1:xc2, yc1:yc2]
         temp_kcoef[xp1:xp2, yp1:yp2] = kcoef[xc1:xc2, yc1:yc2]
-        crown_top = tempvegdem
-        crown_base = torch.fmax(tempvegdem2, temp)  # not below the ground
-        dz_overlap = torch.minimum(a + halfstep, crown_top) - torch.maximum(
-            a - halfstep, crown_base
-        )
+        temp_assumed[xp1:xp2, yp1:yp2] = assumed_overlap[xc1:xc2, yc1:yc2]
+        # pixels for which the shadow test found the crown of this column
+        hit = (vegsh2 > 0) & (temp_treecover > 0)
+        dz_overlap = torch.clamp(
+            templastfabovea - a, max=float(dz_stretch)
+        ) - torch.clamp(templastgabovea - a, min=0.0)
+        measured = dz_overlap > 0
+        # no measurable overlap: assume half of one cell
         dL = (
-            torch.clamp(dz_overlap, min=0.0)
+            torch.where(measured, dz_overlap.to(a.dtype), temp_assumed)
+            * hit
             * inv_sin_alt
-            * (temp_treecover > 0)
         ).to(a.dtype)
         k_lambertbeer += temp_kcoef * dL
         L_total += dL
         if debug:
             for tid in present_ids:
                 tree_pathlength_overlap[tid] += dL * (temp_treecover == tid)
+            L_assumed += dL * ~measured
 
         index += 1
 
@@ -659,5 +697,5 @@ def shadowingfunction_wallheight_23_treecover(
         )
 
     if debug:
-        result = result + (tree_pathlength_overlap,)
+        result = result + (tree_pathlength_overlap, L_assumed)
     return result
