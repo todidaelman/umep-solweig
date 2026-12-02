@@ -3,11 +3,9 @@ import math
 
 try:
     import torch
-    import torch.nn.functional as F
-except:
-    pass
+except ImportError:
+    torch = None
 author = "xlinfr and Lemap01"
-
 
 def shade_on_walls(azimuth, aspect, walls, dsm, f, shvoveg):
     # wall shadows wall parameterization

@@ -433,6 +433,11 @@ def solweig_run(configPath, feedback):
                 )  # changes in psi not implemented yet
         else:
             diffsh = shmat
+            # Without vegetation no patch is blocked by it. Shadow matrix
+            # files written before this convention hold zeros here, which
+            # would send every patch to the vegetation emitter.
+            vegshmat = np.ones_like(shmat)
+            vbshvegshmat = np.ones_like(shmat)
 
         # Estimate number of patches based on shadow matrices
         if shmat.shape[2] == 145:
@@ -475,7 +480,7 @@ def solweig_run(configPath, feedback):
         ] = Tgmaps_v1(lcgrid.copy(), param)
     else:
         TgK = Knight + param["Ts_deg"]["Value"]["Cobble_stone_2014a"]
-        Tstart = Knight - param["Tstart"]["Value"]["Cobble_stone_2014a"]
+        Tstart = Knight + param["Tstart"]["Value"]["Cobble_stone_2014a"]
         TmaxLST = param["TmaxLST"]["Value"]["Cobble_stone_2014a"]
         alb_grid = (
             Knight
@@ -849,7 +854,7 @@ def solweig_run(configPath, feedback):
         # Save I0 for I0 vs. Kdown output plot to check if UTC is off
         if i < first_unique_day.shape[0]:
             I0_array[i] = I0
-        elif i == first_unique_day.shape[0]:
+        if i == first_unique_day.shape[0] or i == len(Ta) - 1:
             # Output I0 vs. Kglobal plot
             radG_for_plot = radG[DOY == first_unique_day[0]]
             # hours_for_plot = hours[DOY == first_unique_day[0]]

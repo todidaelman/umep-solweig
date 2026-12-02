@@ -5,8 +5,8 @@ from math import radians
 
 try:
     import torch
-except:
-    pass
+except ImportError:
+    torch = None
 
 # from numba import jit
 

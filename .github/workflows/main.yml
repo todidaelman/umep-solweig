@@ -1,21 +1,93 @@
-name: Publish Python Package
+name: Test and Publish Python Package
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     tags:
-      - '*'
+      - "*"
   pull_request:
-    branches: "*"
+    branches: [main]
+
+permissions:
+  contents: read
+
 
 jobs:
-  deploy:
+  test:
+    name: Test Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 30
 
-    permissions:
-      id-token: write
-      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.9"
+          - "3.10"
+          - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
+        # The Python 3.12 job follows the OSGeo4W build (Python 3.12, GDAL 3.13).
+        # Move the pin when OSGeo4W moves to a new GDAL series.
+        include:
+          - python-version: "3.12"
+            gdal-spec: "gdal=3.13"
+
+    defaults:
+      run:
+        shell: bash -el {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Miniconda
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          activate-environment: solweig-test
+          python-version: ${{ matrix.python-version }}
+          channels: conda-forge
+          channel-priority: strict
+
+      - name: Install dependencies
+        run: |
+          conda install -y \
+            numpy \
+            scipy \
+            pandas \
+            scikit-learn \
+            "${{ matrix.gdal-spec || 'gdal' }}" \
+            psutil \
+            matplotlib \
+            pytest \
+            pytest-cov
+
+      - name: Install umep-solweig
+        run: |
+          python -m pip install -e . --no-deps
+
+      - name: Show environment
+        run: |
+          python --version
+          python -c "import numpy; print('NumPy:', numpy.__version__)"
+          python -c "import scipy; print('SciPy:', scipy.__version__)"
+          python -c "import pandas; print('pandas:', pandas.__version__)"
+          python -c "import matplotlib; print('matplotlib:', matplotlib.__version__)"
+          python -c "from osgeo import gdal; print('GDAL:', gdal.VersionInfo('--version'))"
+          python -c "import umep_solweig; print('umep_solweig import OK')"
+
+      - name: Run tests
+        run: |
+          python -m pytest -v -m "not benchmark"
+
+
+  build:
+    name: Build package
+    needs: test
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -26,36 +98,56 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
-      - name: Install dependencies and build package
+      - name: Install build tools
         run: |
-          python -m pip install --upgrade pip setuptools wheel build twine setuptools_scm
-          python -m build
-          ls -la dist/
+          python -m pip install --upgrade pip
+          python -m pip install build twine
 
-      - name: Verify build artifacts
+      - name: Build package
+        run: python -m build
+
+      - name: Check package
         run: |
-          echo "Checking build artifacts..."
-          ls -la dist/
-          echo "Package contents:"
-          tar -tzf dist/*.tar.gz | head -20
+          python -m twine check dist/*
+          ls -lh dist/
 
-      # Publication vers Test PyPI (Déclenché par un push sur main)
-      - name: Publish distribution to Test PyPI
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: pypa/gh-action-pypi-publish@v1.12.4
-        with:
-          packages_dir: dist/
-          verbose: true
-          skip_existing: true
-          repository_url: https://test.pypi.org/legacy/
+      - name: Show generated package version
+        run: |
+          python - <<'PY'
+          from pathlib import Path
 
-      # Publication vers PyPI Officiel (Déclenché par un Tag)
-      - name: Publish distribution to PyPI
-        if: startsWith(github.ref, 'refs/tags')
-        uses: pypa/gh-action-pypi-publish@v1.12.4
+          print("Built files:")
+          for path in Path("dist").iterdir():
+              print(f"  {path.name}")
+          PY
+
+      - name: Upload distribution artifact
+        uses: actions/upload-artifact@v4
         with:
-          packages_dir: dist/
+          name: python-package-distributions
+          path: dist/
+
+
+  publish:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Download distribution
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
           verbose: true
-          skip_existing: true

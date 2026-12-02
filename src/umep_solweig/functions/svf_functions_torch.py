@@ -1,13 +1,21 @@
 try:
     import torch
-except:
-    pass
+except ImportError:
+    torch = None
 
 from ..util import shadowingfunctions_torch as shadow
 from ..util.SEBESOLWEIGCommonFiles.create_patches_torch import create_patches
 
 
-def _to_tensor(x, device, dtype=torch.float32):
+def _to_tensor(x, device, dtype=None):
+    if torch is None:
+        raise ImportError(
+            "PyTorch is required for GPU functionality."
+        )
+
+    if dtype is None:
+        dtype = torch.float32
+
     if isinstance(x, torch.Tensor):
         return x.to(device)
     if x is None:
@@ -16,7 +24,7 @@ def _to_tensor(x, device, dtype=torch.float32):
 
 
 # from ..functions.wallalgorithms import findwalls
-from . import wallalgorithms_torch as wa
+# from . import wallalgorithms_torch as wa
 from . import svf_for_voxels_torch as svfv
 from ..util.SEBESOLWEIGCommonFiles import (
     shadowingfunction_wallheight_13_torch as shb,
@@ -26,9 +34,9 @@ from ..util.SEBESOLWEIGCommonFiles import (
 )
 
 # remove
-from ..util.misc import saveraster
-from osgeo.gdalconst import *
-from osgeo import gdal, osr
+# from ..util.misc import saveraster
+# from osgeo.gdalconst import *
+# from osgeo import gdal, osr
 
 
 def annulus_weight(altitude, aziinterval, device):
@@ -138,8 +146,12 @@ def svfForProcessing153(
     wallScheme,
     demlayer,
     feedback,
-    device=torch.device("cpu"),
+    device=None,
 ):
+    if torch is None:
+        raise ImportError("PyTorch is required")
+    if device is None:
+        device = torch.device("cpu")
 
     with torch.no_grad():
 
@@ -372,6 +384,11 @@ def svfForProcessing153(
                         sh = shadow.shadowingfunctionglobalradiation(
                             dsm, azimuth, altitude, scale, feedback, 1, device
                         )
+                        # No vegetation: nothing is blocked by it, as in the
+                        # wall-scheme branch above. Zeros would make the
+                        # anisotropic sky treat every patch as vegetation.
+                        vegshmat[:, :, index] = 1.0
+                        vbshvegshmat[:, :, index] = 1.0
 
                 shmat[:, :, index] = sh
 

@@ -7,8 +7,8 @@ import math
 
 try:
     import torch
-except:
-    pass
+except ImportError:
+    torch = None
 
 
 def clearnessindex_2013b(zen, jday, Ta, RH, radG, location, P):

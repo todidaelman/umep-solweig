@@ -2,8 +2,8 @@ from __future__ import division
 
 try:
     import torch
-except:
-    pass
+except ImportError:
+    torch = None
 
 
 def diffusefraction(radG, altitude, Kt, Ta, RH):

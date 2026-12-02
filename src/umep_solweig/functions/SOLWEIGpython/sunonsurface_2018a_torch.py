@@ -1,5 +1,8 @@
 import math
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 
 
 def sunonsurface_2018a(

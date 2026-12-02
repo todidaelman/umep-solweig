@@ -11,7 +11,7 @@ from __future__ import absolute_import
 try:
     import torch
 except ImportError:
-    pass
+    torch = None
 
 import numpy as np
 from ...util.umep_solweig_export_component import read_solweig_config
@@ -723,7 +723,7 @@ def solweig_run(configPath, feedback):
                 dsm,
             )
 
-            static = build_static_wall_tensors(voxelTable, device)        
+            static = build_static_wall_tensors(voxelTable, device)
 
             woi_file = configDict["woi_file"]
             if woi_file:

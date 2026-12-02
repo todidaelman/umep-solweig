@@ -1,8 +1,8 @@
 __author__ = "xlinfr & Lemap01"
 try:
     import torch
-except:
-    pass
+except ImportError:
+    torch = None
 
 
 def sun_distance(jday):

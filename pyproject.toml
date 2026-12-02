@@ -1,16 +1,16 @@
 [build-system]
-requires = ["setuptools>=65.0", "wheel"]
+requires = ["setuptools>=65.0", "wheel", "setuptools_scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "umep-solweig"
-version = "2026.1.0"
-description = "SOLWEIG algorithm implementation for urban thermal and radiation simulation"
+dynamic = ["version"]
+description = "Official SOLWEIG algorithm implementation for urban thermal and radiation simulation"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 license = {text = "GPL-3.0-only"}
 authors = [
-    {name = "UMEP Development Team", email = "umep@geo.su.se"}
+    {name = "UMEP Development Team", email = "fredrikl@gvc.gu.se"}
 ]
 keywords = [
     "urban climate",
@@ -26,35 +26,31 @@ classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Topic :: Scientific/Engineering :: Physics",
 ]
 
 dependencies = [
-    "numpy>=1.21.0",
-    "scipy>=1.7.0",
-    "netCDF4>=1.5.0",
-    "pandas>=3.0",
-    "scipy>=1.17.0",
-    "gdal>=3.10.1",
+    "numpy>=1.23.0",
+    "pandas>=2.2.3",
+    "scipy>=1.13.1",
 ]
 
 [project.optional-dependencies]
 torch = [
     "torch>=1.10.0",
 ]
-gpu = [
-    "torch>=1.10.0",
-    "cuda-toolkit>=11.2",
-]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    "matplotlib",
+    "psutil>=5.9",
     "black>=23.0",
     "flake8>=5.0",
     "mypy>=1.0",
@@ -78,9 +74,12 @@ packages = { find = { where = ["src"] } }
 [tool.setuptools.package-data]
 umep_solweig = ["py.typed"]
 
+[tool.setuptools_scm]
+local_scheme = "no-local-version"
+
 [tool.black]
 line-length = 100
-target-version = ['py38', 'py39', 'py310', 'py311', 'py312']
+target-version = ['py39', 'py310', 'py311', 'py312', 'py313']
 include = '\.pyi?$'
 extend-exclude = '''
 /(
@@ -107,7 +106,7 @@ ensure_newline_before_comments = true
 skip_gitignore = true
 
 [tool.mypy]
-python_version = "3.8"
+python_version = "3.9"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
@@ -116,4 +115,7 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = "--cov=umep-solweig --cov-report=html --cov-report=term-missing"
+addopts = "--cov=umep_solweig --cov-report=term-missing"
+markers = [
+    "benchmark: timing comparison of the numpy and torch runs; needs torch, not run in CI",
+]
